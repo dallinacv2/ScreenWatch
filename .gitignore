@@ -1,0 +1,15 @@
+# Salidas de sesiones (pueden ser grandes)
+output/
+__pycache__/
+*.pyc
+
+# Entorno virtual
+.venv/
+venv/
+
+# Binario del tunel (grande; la app lo descarga si falta)
+bin/cloudflared.exe
+
+# Archivos temporales
+*.tmp
+*.part

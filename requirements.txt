@@ -1,0 +1,16 @@
+# Dependencias de ScreenWatch
+#
+# Instalación:
+#   python -m pip install -r requirements.txt
+#
+# Además hace falta Tesseract OCR (motor de reconocimiento de texto):
+#   winget install --id UB-Mannheim.TesseractOCR -e --source winget
+#
+# Y el modelo de idioma español (spa.traineddata) se copia a la carpeta
+# tessdata del proyecto. El modelo inglés (eng.traineddata) ya viene con
+# Tesseract y se copia igualmente para que el OCR sea rápido y consistente.
+
+opencv-python>=4.9
+numpy>=1.26
+Pillow>=10.0
+mss>=9.0
