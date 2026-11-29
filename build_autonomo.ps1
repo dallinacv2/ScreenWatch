@@ -150,6 +150,14 @@ $enc = New-Object System.Text.ASCIIEncoding
 [System.IO.File]::WriteAllText((Join-Path $dist "COMPARTIR_PISTAS.bat"), $batCompartir, $enc)
 [System.IO.File]::WriteAllText((Join-Path $dist "VER_PISTAS.bat"), $batVer, $enc)
 
+# Los .bat deben usar saltos de linea CRLF (los escribe cmd.exe).
+foreach ($name in @("EJECUTAR.bat", "INICIAR_VIVO.bat", "ANALIZAR_VIDEO.bat", "COMPARTIR_PISTAS.bat", "VER_PISTAS.bat")) {
+    $p = Join-Path $dist $name
+    $t = [System.IO.File]::ReadAllText($p)
+    $t = $t -replace "`r?`n", "`r`n"
+    [System.IO.File]::WriteAllText($p, $t, $enc)
+}
+
 # ---------------------------------------------------------------------------
 # 5) LEEME.txt
 # ---------------------------------------------------------------------------
