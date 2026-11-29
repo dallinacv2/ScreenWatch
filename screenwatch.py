@@ -50,6 +50,7 @@ def _cmd_live(args: argparse.Namespace) -> int:
 
 
 def _cmd_video(args: argparse.Namespace) -> int:
+    from sw.core import APP_DIR
     from sw.video import process_video
 
     if not os.path.isfile(args.video):
@@ -57,7 +58,7 @@ def _cmd_video(args: argparse.Namespace) -> int:
         return 2
 
     out_dir = args.out or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
+        APP_DIR,
         "output",
         os.path.splitext(os.path.basename(args.video))[0],
     )
@@ -278,6 +279,10 @@ def _ensure_dependencies() -> None:
     Así la app se puede ejecutar en un PC nuevo con solo ``python screenwatch.py``:
     si falta alguna librería, se instala con pip y se vuelve a lanzar.
     """
+    if getattr(sys, "frozen", False):
+        # Versión empaquetada: Python y las librerías ya van dentro.
+        return
+
     required = [
         ("cv2", "opencv-python"),
         ("numpy", "numpy"),

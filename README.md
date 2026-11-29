@@ -7,6 +7,21 @@ la pista (por ejemplo la terminación **`ETE`** en rojo), la app la aísla, la
 lee y propone palabras que podrían completarla (`JUGUETE`, `PAQUETE`,
 `BILLETE`…).
 
+## Versión autónoma (recomendada)
+
+Si solo quieres **usar** la app, descarga el ZIP autónomo y descomprímelo:
+**no hace falta instalar Python ni Tesseract**. Ya incluye el intérprete, las
+librerías y el motor OCR.
+
+1. Descomprime la carpeta `ScreenWatch` (por ejemplo en `C:\ScreenWatch`).
+2. Abre el vídeo en el navegador.
+3. Doble clic en **`EJECUTAR.bat`**.
+4. Elige la ventana del navegador (≥ 700 px de ancho), deja **Solo pistas** y
+   **Color: Rojo**, y pulsa **Iniciar**.
+
+> Windows puede avisar de que el `.exe` no tiene firma digital: pulsa
+> **Más información → Ejecutar de todas formas**.
+
 ## Qué hace
 
 - **OCR general**: lee el texto normal de la pantalla con Tesseract.
@@ -19,7 +34,10 @@ lee y propone palabras que podrían completarla (`JUGUETE`, `PAQUETE`,
   español que acaban así.
 - **Guardado**: exporta un CSV con las detecciones y un resumen legible.
 
-## Requisitos
+## Requisitos (solo si ejecutas desde el código fuente)
+
+> La **versión autónoma** ya trae todo esto dentro. Esta sección es para
+> ejecutar `screenwatch.py` directamente con Python.
 
 1. **Python 3.10+**.
 2. **Tesseract OCR** instalado. En Windows:

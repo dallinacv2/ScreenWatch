@@ -13,3 +13,11 @@ bin/cloudflared.exe
 # Archivos temporales
 *.tmp
 *.part
+
+# Tesseract embebido para la version autonoma (grande)
+tesseract/
+
+# Artefactos de PyInstaller
+build/
+dist/
+*.spec.bak

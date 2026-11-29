@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import unicodedata
 from dataclasses import dataclass, replace
@@ -25,9 +26,28 @@ from typing import Iterable, Optional, Sequence
 import cv2
 import numpy as np
 
-APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_TESSDATA = os.path.join(APP_DIR, "tessdata")
-DATA_DIR = os.path.join(APP_DIR, "data")
+# Cuando la app va empaquetada con PyInstaller, los archivos del programa
+# viven en una carpeta temporal (_MEIPASS) y el ejecutable en otra. Guardamos
+# los resultados junto al .exe y buscamos los recursos en ambos sitios.
+FROZEN = bool(getattr(sys, "frozen", False))
+if FROZEN:
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+RESOURCE_DIR = getattr(sys, "_MEIPASS", APP_DIR)
+
+
+def _resource_path(name: str) -> str:
+    """Devuelve la primera ruta existente para un recurso (junto al .exe o empaquetado)."""
+    for base in (APP_DIR, RESOURCE_DIR):
+        candidate = os.path.join(base, name)
+        if os.path.exists(candidate):
+            return candidate
+    return os.path.join(APP_DIR, name)
+
+
+DEFAULT_TESSDATA = _resource_path("tessdata")
+DATA_DIR = _resource_path("data")
 WORDLIST_PATH = os.path.join(DATA_DIR, "es_common.txt")
 
 # En Windows evitamos que se abra una consola cada vez que se llama a tesseract.
@@ -121,6 +141,10 @@ def find_tesseract() -> str:
     env = os.environ.get("TESSERACT_EXE", "")
     candidates = [
         env,
+        # Copia incluida dentro del paquete autónomo.
+        os.path.join(APP_DIR, "tesseract", "tesseract.exe"),
+        os.path.join(RESOURCE_DIR, "tesseract", "tesseract.exe"),
+        # Instalación normal en Windows.
         r"C:\Program Files\Tesseract-OCR\tesseract.exe",
         r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
         shutil.which("tesseract") or "",
