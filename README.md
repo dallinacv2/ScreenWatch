@@ -275,8 +275,8 @@ El detector de pistas:
   en ese caso elige el **color exacto** de la pista para reducirlo. `Rojo`
   (opción por defecto) es además el modo más rápido.
 - Tesseract tarda unos **0,5-1 s por fotograma** a 720p con un color concreto;
-  en vivo la app procesa aproximadamente **1-2 fotogramas por segundo**, aunque
-  pidas más FPS. Subir los FPS no acelera el OCR: el límite es el propio
+  en vivo la app pide **3 FPS por defecto**, aunque en PCs lentos el OCR puede
+  limitarla a 1-2. Subir los FPS no acelera el OCR: el límite es el propio
   Tesseract. `Cualquiera` prueba los ocho colores y es bastante más lento
   (2-4 s por fotograma), así que puede perderse una pista muy breve.
 - La ventana vigilada debe medir **al menos ~700 px de ancho**. Por debajo de
@@ -292,6 +292,18 @@ El detector de pistas:
 - La sincronización con OneDrive copia los archivos de pistas, no el vídeo
   anotado grande; OneDrive debe estar en marcha para subirlos.
 
+## Prueba de regresión con el clip
+
+Para validar cualquier cambio **sin esperar a que salga una pista en vivo**:
+
+```powershell
+python tests/test_clip_regresion.py "C:\ruta\clip_20261125_223254.mp4"
+```
+
+o doble clic en **`probar_clip.bat`**. Comprueba que en el clip se detectan
+**`ME`** y **`LI`** y que se rechazan los falsos positivos típicos (cartel
+rojo, barra de progreso y prenda roja).
+
 ## Resultado con el vídeo de ejemplo
 
 Con `2026-11-24 21-57-17.mp4` (74 s, 1280×720) la app detecta la pista roja
@@ -300,7 +312,7 @@ pantalla, y propone completaciones como **JUGUETE**, **PAQUETE**, **BILLETE**,
 **COHETE** o **SIETE**.
 
 Con el clip `clip_20261125_223254.mp4` (61 s, 1920×1080, rótulo rojo que entra
-por la izquierda) y el modo **`Rojo`** la app anuncia **`ME`** (94 %) y
-**`LI`** (95 %) y descarta el marcador de arriba a la izquierda, la caja de
-regalo dorada, la casita roja de la pared, la piel y la ropa. Para que salga
-igual, vigila una ventana de **≥ 700 px de ancho**.
+por la izquierda) y el modo **`Rojo`** a **3 FPS** la app anuncia **`ME`**
+(94 %) y **`LI`** (90-95 %) y descarta el marcador de arriba a la izquierda, la
+caja de regalo dorada, la casita roja de la pared, la piel y la ropa. Para que
+salga igual, vigila una ventana de **≥ 700 px de ancho**.
