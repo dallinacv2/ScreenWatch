@@ -13,6 +13,8 @@ Si solo quieres **usar** la app, descarga el ZIP autónomo y descomprímelo:
 **no hace falta instalar Python ni Tesseract**. Ya incluye el intérprete, las
 librerías y el motor OCR.
 
+**[Descargar ScreenWatch_Autonomo.zip](https://github.com/dallinacv2/ScreenWatch/releases/download/v1.0.0/ScreenWatch_Autonomo.zip)** (138 MB)
+
 1. Descomprime la carpeta `ScreenWatch` (por ejemplo en `C:\ScreenWatch`).
 2. Abre el vídeo en el navegador.
 3. Doble clic en **`EJECUTAR.bat`**.
