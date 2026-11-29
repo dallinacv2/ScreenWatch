@@ -61,7 +61,9 @@ if (-not (Test-Path (Join-Path $dist "ScreenWatch.exe"))) {
 # ---------------------------------------------------------------------------
 Write-Host "Copiando recursos ..."
 foreach ($d in @("tesseract", "tessdata", "data", "bin")) {
-    Copy-Item -Path (Join-Path $root $d) -Destination (Join-Path $dist $d) -Recurse -Force
+    $dest = Join-Path $dist $d
+    if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+    Copy-Item -Path (Join-Path $root $d) -Destination $dest -Recurse -Force
 }
 Copy-Item (Join-Path $root "README.md") $dist -Force
 
@@ -130,14 +132,9 @@ start "" "output"
 endlocal
 "@
 
-$enc = New-Object System.Text.ASCIIEncoding
-[System.IO.File]::WriteAllText((Join-Path $dist "EJECUTAR.bat"), $batEjecutar, $enc)
-[System.IO.File]::WriteAllText((Join-Path $dist "INICIAR_VIVO.bat"), $batVivo, $enc)
-[System.IO.File]::WriteAllText((Join-Path $dist "ANALIZAR_VIDEO.bat"), $batVideo, $enc)
-[System.IO.File]::WriteAllText((Join-Path $dist "COMPARTIR_PISTAS.bat"), $batCompartir, $enc)
-[System.IO.File]::WriteAllText((Join-Path $dist "VER_PISTAS.bat"), $batVer, $enc)
-
 # Quitar lanzadores antiguos basados en Python, si quedaron de una copia.
+# (Antes de escribir los nuevos: en Windows los nombres no distinguen
+# mayusculas/minusculas.)
 foreach ($old in @(
     "iniciar_solo_pistas.bat", "iniciar_vivo.bat", "analizar_video.bat",
     "compartir_pistas.bat", "ver_pistas.bat", "INSTALAR.bat", "requirements.txt"
@@ -145,6 +142,13 @@ foreach ($old in @(
     $p = Join-Path $dist $old
     if (Test-Path $p) { Remove-Item $p -Force }
 }
+
+$enc = New-Object System.Text.ASCIIEncoding
+[System.IO.File]::WriteAllText((Join-Path $dist "EJECUTAR.bat"), $batEjecutar, $enc)
+[System.IO.File]::WriteAllText((Join-Path $dist "INICIAR_VIVO.bat"), $batVivo, $enc)
+[System.IO.File]::WriteAllText((Join-Path $dist "ANALIZAR_VIDEO.bat"), $batVideo, $enc)
+[System.IO.File]::WriteAllText((Join-Path $dist "COMPARTIR_PISTAS.bat"), $batCompartir, $enc)
+[System.IO.File]::WriteAllText((Join-Path $dist "VER_PISTAS.bat"), $batVer, $enc)
 
 # ---------------------------------------------------------------------------
 # 5) LEEME.txt
@@ -196,7 +200,9 @@ Mas informacion: README.md
 $zip = "C:\Users\ACV2\ScreenWatch_Autonomo.zip"
 if (Test-Path $zip) { Remove-Item $zip -Force }
 Write-Host "Comprimiendo en $zip ..."
-Compress-Archive -Path $dist -DestinationPath $zip -CompressionLevel Optimal
+# Usamos Python para que las rutas internas del ZIP usen "/" (compatible con
+# cualquier descompresor, no solo con el Explorador de Windows).
+python -c "import shutil; shutil.make_archive(r'C:\Users\ACV2\ScreenWatch_Autonomo', 'zip', root_dir=r'$(Split-Path $dist)', base_dir='ScreenWatch')"
 $mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
 Write-Host ""
 Write-Host "Listo:"
