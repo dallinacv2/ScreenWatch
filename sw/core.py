@@ -411,8 +411,10 @@ class ColorClueDetector:
         min_group_area: int = 1500,
         max_groups: int = 2,
         max_ocr: int = 3,
-        min_conf: float = 70.0,
-        red_purity_min: float = 0.45,
+        min_conf: float = 82.0,
+        red_purity_min: float = 0.55,
+        max_solidity: float = 0.75,
+        max_aspect: float = 6.0,
     ) -> None:
         self.ocr = ocr
         self.colors = parse_colors(colors)
@@ -422,6 +424,8 @@ class ColorClueDetector:
         self.max_ocr = max_ocr
         self.min_conf = min_conf
         self.red_purity_min = red_purity_min
+        self.max_solidity = max_solidity
+        self.max_aspect = max_aspect
         # Caché de OCR: si en el mismo sitio sigue habiendo exactamente la
         # misma forma (un logo fijo), reutilizamos la lectura en vez de
         # gastar 1-2 s por fotograma. Si la forma cambia (otra pista en el
@@ -501,6 +505,13 @@ class ColorClueDetector:
             total_area = sum(c["area"] for c in items)
             solidity = total_area / max(1, w * h)
             if solidity < 0.16:
+                continue
+            # Un bloque de color macizo (barra de progreso, cartel, prenda)
+            # no es texto: las letras tienen huecos y bordes.
+            if solidity > self.max_solidity:
+                continue
+            # Una franja muy ancha y baja es una barra, no una palabra.
+            if (w / max(1, h)) > self.max_aspect:
                 continue
             candidates.append(
                 {"items": items, "bbox": (x, y, w, h), "score": total_area * solidity}
@@ -607,6 +618,16 @@ class ColorClueDetector:
                 continue
             if not re.search(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]", text):
                 continue
+            # Una palabra de verdad son varias letras separadas. Un cartel,
+            # una barra o una prenda de ropa suele ser una sola mancha maciza
+            # que el OCR "lee" como dos letras por casualidad. Si las letras
+            # aparecen unidas (p. ej. por el brillo), solo lo aceptamos con
+            # confianza muy alta y una forma claramente alargada de texto.
+            if len(text) >= 2 and len(items) < 2:
+                solidity = sum(i["area"] for i in items) / max(1, w * h)
+                aspect = w / max(1, h)
+                if conf < 90.0 or solidity > 0.70 or not (0.6 <= aspect <= 3.2):
+                    continue
             # Una letra suelta exige más confianza que una palabra.
             needed = max(self.min_conf, 88.0) if len(text) == 1 else self.min_conf
             if conf < needed:
@@ -660,9 +681,9 @@ class WordTracker:
         clue_stable: int = 2,
         clue_window: float = 6.0,
         clue_cooldown: float = 8.0,
-        clue_min_conf: float = 70.0,
-        clue_single_min_conf: float = 88.0,
-        clue_instant_conf: float = 90.0,
+        clue_min_conf: float = 85.0,
+        clue_single_min_conf: float = 90.0,
+        clue_instant_conf: float = 92.0,
         clue_max_age: float = 15.0,
         clue_repeat_cooldown: float = 90.0,
         clue_static_after: float = 30.0,

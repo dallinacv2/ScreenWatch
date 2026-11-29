@@ -88,7 +88,7 @@ class LiveApp:
         self._sync_pending = False
         self._sync_thread: Optional[threading.Thread] = None
 
-        self._fps = 1.5
+        self._fps = 3.0
         self._min_conf = 65.0
         self._use_clues = True
 
