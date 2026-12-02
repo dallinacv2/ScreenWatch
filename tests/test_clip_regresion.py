@@ -66,7 +66,7 @@ def _detect_window(clip: str, start: float, end: float, fps: float = 4.0) -> lis
         ok, frame = cap.read()
         if not ok:
             break
-        words = detector.detect(frame)
+        words = detector.detect(frame, t)
         for event in tracker.update(words, t):
             found.append(event.text.upper())
         t += 1.0 / fps
@@ -99,10 +99,63 @@ def _check_false_positives() -> list[str]:
     detector = ColorClueDetector(ocr, colors="rojo", max_ocr=4)
     tracker = WordTracker(stable=2, clue_stable=2, clue_cooldown=8.0)
     leaked: list[str] = []
+    t = 0.0
     for name, frame in _fake_frames():
-        for event in tracker.update(detector.detect(frame), 0.0):
-            leaked.append(f"{name}: {event.text}")
+        for _ in range(6):
+            for event in tracker.update(detector.detect(frame), t):
+                leaked.append(f"{name}: {event.text}")
+            t += 0.25
     return leaked
+
+
+def _moving_letter(letter: str, frames: int = 6) -> list[np.ndarray]:
+    """Letra roja grande que se desplaza, como las pistas del juego."""
+    out: list[np.ndarray] = []
+    for i in range(frames):
+        img = np.zeros((720, 1280, 3), np.uint8)
+        img[:] = (40, 40, 45)
+        cv2.putText(
+            img,
+            letter,
+            (240 + i * 40, 300 + i * 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            3.4,
+            (0, 0, 255),
+            14,
+        )
+        out.append(img)
+    return out
+
+
+def _check_single_letters() -> tuple[list[str], list[str]]:
+    """Letras sueltas que se mueven (deben salir) y quietas (no deben salir)."""
+    ocr = OcrEngine(lang="eng", min_conf=65.0)
+    found: list[str] = []
+    leaked: list[str] = []
+    for letter in ("A", "L", "I", "CH", "LA", "ME"):
+        detector = ColorClueDetector(ocr, colors="rojo", max_ocr=4)
+        tracker = WordTracker(stable=2, clue_stable=2, clue_cooldown=8.0)
+        t = 0.0
+        texts: list[str] = []
+        for frame in _moving_letter(letter):
+            for event in tracker.update(detector.detect(frame), t):
+                texts.append(event.text.upper())
+            t += 0.25
+        if texts:
+            found.append(f"{letter}->{texts[0]}")
+        else:
+            found.append(f"{letter}->nada")
+
+        # La misma letra quieta es un logo del decorado: no debe salir.
+        detector = ColorClueDetector(ocr, colors="rojo", max_ocr=4)
+        tracker = WordTracker(stable=2, clue_stable=2, clue_cooldown=8.0)
+        static = _moving_letter(letter)[0]
+        t = 0.0
+        for _ in range(8):
+            for event in tracker.update(detector.detect(static), t):
+                leaked.append(f"{letter} fija: {event.text}")
+            t += 0.25
+    return found, leaked
 
 
 def main(argv: list[str]) -> int:
@@ -117,9 +170,19 @@ def main(argv: list[str]) -> int:
     leaked = _check_false_positives()
     print(f"Falsos positivos: {leaked or 'ninguno'}")
 
-    ok = "ME" in me and "LI" in li and not leaked
+    letters, letter_leaks = _check_single_letters()
+    print(f"Letras sueltas: {letters}")
+    print(f"Letras quietas: {letter_leaks or 'ninguna'}")
+
+    ok = (
+        "ME" in me
+        and "LI" in li
+        and not leaked
+        and not letter_leaks
+        and all(not item.endswith("nada") for item in letters)
+    )
     if ok:
-        print("\nRESULTADO: OK - ME y LI detectadas; falsos positivos rechazados.")
+        print("\nRESULTADO: OK - ME, LI y letras sueltas detectadas; falsos positivos rechazados.")
         return 0
     print("\nRESULTADO: FALLO - revisa el detector.")
     return 1

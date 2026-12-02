@@ -30,6 +30,7 @@ from .core import (
     WordTracker,
     annotate_frame,
     fmt_time,
+    merge_clue_events,
     save_events_csv,
     save_summary,
     suggest_completions,
@@ -88,7 +89,7 @@ class LiveApp:
         self._sync_pending = False
         self._sync_thread: Optional[threading.Thread] = None
 
-        self._fps = 3.0
+        self._fps = 5.0
         self._min_conf = 65.0
         self._use_clues = True
 
@@ -141,7 +142,7 @@ class LiveApp:
         ttk.Label(top, text="FPS:").grid(row=2, column=3, padx=(8, 2), sticky="e")
         self.fps_var = tk.DoubleVar(value=self._fps)
         fps_spin = ttk.Spinbox(
-            top, from_=0.5, to=5.0, increment=0.5, width=5, textvariable=self.fps_var
+            top, from_=0.5, to=10.0, increment=0.5, width=5, textvariable=self.fps_var
         )
         fps_spin.grid(row=2, column=4, sticky="w")
 
@@ -376,7 +377,12 @@ class LiveApp:
             return
 
         self._ocr = ocr
-        self._clue = ColorClueDetector(ocr, colors=self._clue_colors, max_ocr=4)
+        # El OCR de Tesseract tarda ~0,5 s por forma. En segundo plano la
+        # pista se anuncia por silueta al instante y la lectura del OCR llega
+        # después sin frenar el bucle.
+        self._clue = ColorClueDetector(
+            ocr, colors=self._clue_colors, max_ocr=4, async_ocr=True
+        )
         self._events.clear()
         self._clue_count = 0
         self._frames = 0
@@ -1167,9 +1173,12 @@ class LiveApp:
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             out_dir = os.path.join(APP_DIR, "output", f"live_{stamp}")
         os.makedirs(out_dir, exist_ok=True)
-        save_events_csv(self._events, os.path.join(out_dir, "detecciones.csv"))
+        # Una pista que entra por el borde se lee primero a medias ("I") y
+        # luego entera ("LI"): al guardar nos quedamos con la versión buena.
+        events = merge_clue_events(self._events)
+        save_events_csv(events, os.path.join(out_dir, "detecciones.csv"))
         save_summary(
-            self._events,
+            events,
             os.path.join(out_dir, "resumen.txt"),
             title="ScreenWatch (vivo)",
             duration=self._last_t,

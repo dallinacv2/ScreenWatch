@@ -28,8 +28,11 @@ librerías y el motor OCR.
 
 - **OCR general**: lee el texto normal de la pantalla con Tesseract.
 - **Detector de pistas**: aísla el texto **de color vivo** (rótulos, letras
-  grandes) y lo lee aparte, aunque se esté moviendo por la pantalla. Puede
-  buscar **cualquier color** o uno concreto (rojo, verde, azul, amarillo…).
+  grandes, una o varias letras) y lo lee aparte, aunque se esté moviendo por
+  la pantalla. Puede buscar **cualquier color** o uno concreto (rojo, verde,
+  azul, amarillo…). Reconoce las letras por su **silueta** al instante y deja
+  el OCR de Tesseract como respaldo en segundo plano, así que no frena el
+  análisis.
 - **Seguimiento**: exige que una palabra se vea varias veces antes de
   anunciarla, para no llenar el registro de ruido.
 - **Sugerencias**: dada una terminación como `ETE`, propone palabras del
@@ -78,8 +81,8 @@ En la ventana puedes:
 - **Seleccionar región**: arrastra con el ratón para delimitar la zona.
 - **Elegir ventana…**: sigue automáticamente una ventana (ideal para el
   navegador o el reproductor de vídeo).
-- **FPS**: frecuencia de análisis (0,5–5). Más FPS = más reactivo pero más
-  carga de CPU.
+- **FPS**: frecuencia de análisis (0,5–10; por defecto **5**). Más FPS = más
+  reactivo pero más carga de CPU.
 - **Pistas de color**: activa/desactiva el detector de texto de color.
 - **Solo pistas**: si lo dejas marcado (por defecto), **no** hace OCR del
   texto general y solo muestra las pistas. Es lo recomendado para un vídeo
@@ -251,20 +254,26 @@ El detector de pistas:
    piel también son rojizas, pero con sombras: se descartan sin gastar OCR.
 3. Agrupa las manchas que parecen **letras de la misma palabra** (alturas
    parecidas, misma línea, relleno suficiente) y no mezcla una mota pequeña
-   con las letras. Si la palabra está **cortada por el borde** de la pantalla,
-   espera a que entre entera para no leerla mal (`ME` → `VME`).
-4. Hace OCR solo de los grupos más prometedores, ampliados, con Tesseract
-   (`--psm 8`, con `--psm 7` de respaldo). El coste se limita a unos pocos
-   grupos por fotograma. Las zonas que no cambian (logos fijos) se leen una
-   vez y se reutilizan; si el texto cambia en el mismo sitio, se vuelve a leer.
-5. Pasa el resultado por el **seguimiento**: normalmente una pista debe verse
-   al menos dos veces con buena confianza; si la lectura es **muy clara
-   (≥ 90 %)** se anuncia al primer avistamiento, porque hay pistas que solo
-   están en pantalla un segundo.
+   con las letras. Admite letras sueltas y palabras de varias letras. Si la
+   palabra está **cortada por el borde** de la pantalla no se descarta: se
+   marca como parcial y se le exige algo más de claridad.
+4. Reconoce cada letra **por su silueta** comparándola con tipografías
+   gruesas (y con las formas reales que va aprendiendo del propio juego). Es
+   cuestión de milisegundos, así que se prueba en todos los fotogramas. El
+   **OCR de Tesseract** queda como respaldo y se ejecuta en un **hilo de
+   fondo**: el bucle sigue analizando mientras llega la lectura, y las zonas
+   que no cambian (logos fijos) se leen una vez y se reutilizan.
+5. Pasa el resultado por el **seguimiento**: una pista debe **moverse** al
+   menos 8 px desde donde apareció (o ser claramente nueva) para anunciarse,
+   de modo que los logos y carteles fijos no cuentan. Normalmente se piden dos
+   avistamientos; si la lectura es **muy clara (≥ 90 %)** se anuncia al
+   primer avistamiento. Las barras sueltas (`I`, `1`) son muy fáciles de
+   confundir con adornos, así que piden tres avistamientos y más parecido.
 6. **Ignora los textos fijos del plató** (logos, carteles, marcadores): un
    texto que lleva mucho tiempo seguido en pantalla se marca como parte del
    decorado y no se vuelve a anunciar. Solo se anuncian los textos que
-   **acaban de aparecer**, y la misma pista no se repite durante 90 s.
+   **acaban de aparecer o se mueven**, y la misma pista no se repite durante
+   90 s.
 
 ## Limitaciones
 
@@ -274,11 +283,12 @@ El detector de pistas:
   `Cualquiera` puede aparecer algún falso positivo en pantallas muy coloridas;
   en ese caso elige el **color exacto** de la pista para reducirlo. `Rojo`
   (opción por defecto) es además el modo más rápido.
-- Tesseract tarda unos **0,5-1 s por fotograma** a 720p con un color concreto;
-  en vivo la app pide **3 FPS por defecto**, aunque en PCs lentos el OCR puede
-  limitarla a 1-2. Subir los FPS no acelera el OCR: el límite es el propio
-  Tesseract. `Cualquiera` prueba los ocho colores y es bastante más lento
-  (2-4 s por fotograma), así que puede perderse una pista muy breve.
+- El OCR de Tesseract tarda unos **0,5-1 s por forma**. Por eso el detector
+  reconoce primero por silueta (milisegundos) y manda el OCR a un hilo de
+  fondo; en vivo la app pide **5 FPS por defecto** (hasta 10). En PCs muy
+  lentos la captura puede no llegar a esa cifra. `Cualquiera` prueba los ocho
+  colores y es bastante más lento (2-4 s por fotograma), así que puede
+  perderse una pista muy breve.
 - La ventana vigilada debe medir **al menos ~700 px de ancho**. Por debajo de
   ~640 px las letras quedan demasiado pequeñas y el OCR falla.
 - Los **logos y carteles fijos** del plató se ignoran tras unos segundos; aun
@@ -301,8 +311,16 @@ python tests/test_clip_regresion.py "C:\ruta\clip_20261125_223254.mp4"
 ```
 
 o doble clic en **`probar_clip.bat`**. Comprueba que en el clip se detectan
-**`ME`** y **`LI`** y que se rechazan los falsos positivos típicos (cartel
-rojo, barra de progreso y prenda roja).
+**`ME`** y **`LI`**, que las letras sueltas (`A`, `L`, `I`, `CH`, `LA`, `ME`)
+se leen cuando se mueven y se rechazan cuando están quietas, y que no salen
+los falsos positivos típicos (cartel rojo, barra de progreso y prenda roja).
+
+También hay una evaluación rápida por ventanas de tiempo, con el ritmo real
+del modo en vivo:
+
+```powershell
+python tests/eval_clip.py "C:\ruta\clip_20261125_223254.mp4" --fps 5 --async
+```
 
 ## Resultado con el vídeo de ejemplo
 
@@ -312,7 +330,9 @@ pantalla, y propone completaciones como **JUGUETE**, **PAQUETE**, **BILLETE**,
 **COHETE** o **SIETE**.
 
 Con el clip `clip_20261125_223254.mp4` (61 s, 1920×1080, rótulo rojo que entra
-por la izquierda) y el modo **`Rojo`** a **3 FPS** la app anuncia **`ME`**
-(94 %) y **`LI`** (90-95 %) y descarta el marcador de arriba a la izquierda, la
-caja de regalo dorada, la casita roja de la pared, la piel y la ropa. Para que
-salga igual, vigila una ventana de **≥ 700 px de ancho**.
+por la izquierda) y el modo **`Rojo`** la app anuncia **`ME`** (93-95 %) y
+**`LI`** (88-95 %) y descarta el marcador de arriba a la izquierda, la caja de
+regalo dorada, la casita roja de la pared, la piel y la ropa. Se ha validado a
+**3 FPS** y a **5 FPS con OCR en segundo plano**: en ambos casos salen solo
+esas dos pistas, sin falsos positivos. Para que salga igual, vigila una
+ventana de **≥ 700 px de ancho**.

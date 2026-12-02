@@ -165,7 +165,9 @@ def process_video(
         t = index / src_fps
         if index % step == 0:
             samples += 1
-            clue_words = clue_detector.detect(frame) if clue_detector is not None else []
+            clue_words = (
+                clue_detector.detect(frame, t) if clue_detector is not None else []
+            )
             generic_words: list[Word] = []
             if (samples - 1) % generic_every == 0:
                 generic_words = ocr.ocr_frame(frame, min_conf=min_conf, min_len=3)

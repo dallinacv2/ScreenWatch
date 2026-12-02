@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import csv
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 from dataclasses import dataclass, replace
@@ -72,6 +74,12 @@ class Word:
     source: str = "ocr"  # "ocr" = texto general, "clue" = pista de color
     color: str = ""
     timestamp: float = 0.0
+    # Parecido de la forma con la tipografía (0-1). Solo lo rellenan las
+    # lecturas hechas por el clasificador de siluetas, no por Tesseract.
+    score: float = 0.0
+    # Fracción de la mancha que no estaba en el fotograma anterior (0-1).
+    # Una pista que aparece de golpe es nueva; un logo fijo no.
+    novel: float = 0.0
 
     @property
     def box(self) -> tuple[int, int, int, int]:
@@ -295,11 +303,13 @@ class OcrEngine:
         return result
 
     # -- pistas de color ---------------------------------------------------
-    def ocr_binary_text(self, mask: np.ndarray) -> tuple[str, float]:
+    def ocr_binary_text(self, mask: np.ndarray, allow_fallback: bool = True) -> tuple[str, float]:
         """OCR de una máscara binaria (texto blanco sobre negro).
 
         Devuelve (texto, confianza). Prueba varias configuraciones porque las
         letras grandes y gruesas a veces se leen mejor como palabra suelta.
+        ``allow_fallback=False`` se queda con la primera pasada: en segundo
+        plano interesa la velocidad y una lectura mala no compensa esperar.
         """
         if mask.size == 0:
             return "", 0.0
@@ -312,7 +322,7 @@ class OcrEngine:
         best_conf = -1.0
         # PSM 8 (palabra suelta) acierta más con letras grandes y gruesas y
         # suele bastar con una sola pasada; PSM 7 queda como respaldo.
-        for psm in (8, 7):
+        for psm in (8, 7) if allow_fallback else (8,):
             words = self._run_tesseract(inv, psm=psm, min_conf=0.0)
             if not words:
                 continue
@@ -327,6 +337,182 @@ class OcrEngine:
             if len(text) >= 2 and conf >= 70.0:
                 break
         return best_text, best_conf
+
+
+class GlyphClassifier:
+    """Reconoce letras sueltas comparando su silueta con tipografías gruesas.
+
+    Tesseract acierta con palabras completas, pero con una letra aislada da
+    confianzas bajas (una "L" al 69 %, una "I" al 73 %) y el detector antiguo
+    las descartaba. Este clasificador compara la forma con letras dibujadas
+    en varias tipografías y, además, aprende la tipografía real del juego a
+    partir de las lecturas buenas de Tesseract.
+
+    Es muy rápido (milisegundos), así que permite analizar muchos más
+    fotogramas por segundo que el OCR.
+    """
+
+    CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    FONTS = (
+        "ariblk.ttf",
+        "seguibl.ttf",
+        "tahomabd.ttf",
+        "impact.ttf",
+        "arialbd.ttf",
+        "verdanab.ttf",
+        "ARLRDBD.TTF",
+        "ERASBD.TTF",
+        "GOTHICB.TTF",
+        "calibrib.ttf",
+    )
+
+    def __init__(self, size: int = 32, max_per_char: int = 16) -> None:
+        self.size = int(size)
+        self.max_per_char = int(max_per_char)
+        self.templates: dict[str, list[np.ndarray]] = {}
+        self._loaded = False
+        self._matrix: Optional[np.ndarray] = None
+        self._chars: list[str] = []
+        self._by_char: dict[str, np.ndarray] = {}
+        self._class_cache: dict[bytes, tuple[str, float, float]] = {}
+        self._dirty = True
+
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+        except Exception:
+            return
+        fonts_dir = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+        for name in self.FONTS:
+            path = os.path.join(fonts_dir, name)
+            if not os.path.isfile(path):
+                continue
+            try:
+                font = ImageFont.truetype(path, 96)
+            except Exception:
+                continue
+            for ch in self.CHARS:
+                try:
+                    img = Image.new("L", (200, 200), 0)
+                    ImageDraw.Draw(img).text((20, 20), ch, fill=255, font=font)
+                except Exception:
+                    continue
+                norm = self._normalize((np.asarray(img) > 96).astype(np.uint8) * 255)
+                if norm is not None:
+                    self.templates.setdefault(ch, []).append(norm)
+
+    def _normalize(self, glyph: np.ndarray) -> Optional[np.ndarray]:
+        """Recorta la letra y la lleva a una rejilla de 32x32 sin deformarla."""
+        ys, xs = np.where(glyph > 0)
+        if len(ys) == 0:
+            return None
+        crop = glyph[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
+        h, w = crop.shape
+        if h < 4 or w < 2:
+            return None
+        inner = self.size - 4
+        scale = inner / float(h)
+        nw = max(1, min(self.size - 2, int(round(w * scale))))
+        nh = max(1, min(inner, int(round(h * scale))))
+        small = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
+        out = np.zeros((self.size, self.size), np.uint8)
+        y0 = (self.size - nh) // 2
+        x0 = (self.size - nw) // 2
+        out[y0 : y0 + nh, x0 : x0 + nw] = small
+        return (out > 96).astype(np.uint8)
+
+    def _build_matrix(self) -> None:
+        """Aplana las plantillas en una matriz para comparar todas de golpe."""
+        rows: list[np.ndarray] = []
+        chars: list[str] = []
+        for ch, tpls in self.templates.items():
+            for tpl in tpls:
+                rows.append(tpl.reshape(-1))
+                chars.append(ch)
+        if not rows:
+            self._matrix = None
+            self._chars = []
+            return
+        self._matrix = np.asarray(rows, dtype=np.uint8)
+        self._chars = chars
+        self._by_char = {}
+        for ch in self.templates:
+            self._by_char[ch] = np.asarray(
+                [i for i, c in enumerate(chars) if c == ch], dtype=np.int32
+            )
+        self._dirty = False
+
+    def classify(self, glyph: np.ndarray) -> tuple[str, float, float]:
+        """Devuelve (letra, parecido 0-1, ventaja sobre la segunda opción)."""
+        self._ensure_loaded()
+        norm = self._normalize(glyph)
+        if norm is None or not self.templates:
+            return "", 0.0, 0.0
+        # Las pistas se repiten muchísimo (la misma letra, fotograma tras
+        # fotograma): la misma silueta da siempre el mismo resultado.
+        key = norm.tobytes()
+        cached = self._class_cache.get(key)
+        if cached is not None:
+            return cached
+        if self._dirty or self._matrix is None:
+            self._build_matrix()
+        if self._matrix is None:
+            return "", 0.0, 0.0
+        flat = norm.reshape(-1).astype(np.int32)
+        inter = self._matrix.astype(np.int32) @ flat
+        union = self._matrix.sum(axis=1, dtype=np.int32) + int(flat.sum()) - inter
+        union = np.maximum(union, 1)
+        scores = inter / union
+        scored: list[tuple[float, str]] = []
+        for ch, idxs in self._by_char.items():
+            scored.append((float(scores[idxs].max()), ch))
+        if not scored:
+            return "", 0.0, 0.0
+        scored.sort(reverse=True)
+        margin = scored[0][0] - (scored[1][0] if len(scored) > 1 else 0.0)
+        # "I" y "1" (o "O" y "0") son casi idénticas en tipografías gruesas.
+        # Las pistas son letras: en un empate técnico nos quedamos con la letra.
+        if len(scored) > 1 and margin < 0.06:
+            prefer_letter = {
+                "1": "I",
+                "0": "O",
+                "5": "S",
+                "8": "B",
+                "2": "Z",
+                "6": "G",
+            }
+            winner = scored[0][1]
+            if winner in prefer_letter and prefer_letter[winner] == scored[1][1]:
+                scored[0], scored[1] = scored[1], scored[0]
+        result = (scored[0][1], float(scored[0][0]), float(margin))
+        if len(self._class_cache) > 4096:
+            self._class_cache.clear()
+        self._class_cache[key] = result
+        return result
+
+    def learn(self, glyph: np.ndarray, char: str) -> None:
+        """Guarda la forma real de una letra leída con confianza por el OCR."""
+        char = char.upper()
+        if char not in self.CHARS:
+            return
+        self._ensure_loaded()
+        norm = self._normalize(glyph)
+        if norm is None:
+            return
+        tpls = self.templates.setdefault(char, [])
+        for tpl in tpls:
+            if int(np.count_nonzero(norm != tpl)) <= 12:
+                return
+        if len(tpls) >= self.max_per_char:
+            tpls.pop(0)
+        tpls.append(norm)
+        # Plantillas nuevas: hay que rehacer la matriz y olvidar resultados.
+        self._dirty = True
+        self._class_cache.clear()
+
 
 
 # ---------------------------------------------------------------------------
@@ -366,8 +552,12 @@ def color_mask(frame: np.ndarray, color: str = "rojo", hsv: Optional[np.ndarray]
         mask = cv2.bitwise_or(mask, cv2.inRange(hsv, lo, hi))
 
     if color == "rojo":
-        b, g, r = cv2.split(frame.astype(np.int16))
-        pure = ((r > 135) & ((r - g) > 70) & ((r - b) > 70)).astype(np.uint8) * 255
+        # Comprobación en BGR sin conversiones caras: cv2.subtract satura a 0,
+        # así que "r-g > 70" equivale a exigir que la resta pase de 70.
+        b, g, r = cv2.split(frame)
+        pure = cv2.inRange(r, 136, 255)
+        pure = cv2.bitwise_and(pure, cv2.inRange(cv2.subtract(r, g), 71, 255))
+        pure = cv2.bitwise_and(pure, cv2.inRange(cv2.subtract(r, b), 71, 255))
         mask = cv2.bitwise_and(mask, pure)
 
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
@@ -411,10 +601,16 @@ class ColorClueDetector:
         min_group_area: int = 1500,
         max_groups: int = 2,
         max_ocr: int = 3,
-        min_conf: float = 82.0,
+        min_conf: float = 70.0,
         red_purity_min: float = 0.55,
         max_solidity: float = 0.75,
         max_aspect: float = 6.0,
+        glyphs: Optional[GlyphClassifier] = None,
+        glyph_min_score: float = 0.64,
+        glyph_min_margin: float = 0.02,
+        glyph_bar_min_score: float = 0.86,
+        ocr_min_interval: float = 0.7,
+        async_ocr: bool = False,
     ) -> None:
         self.ocr = ocr
         self.colors = parse_colors(colors)
@@ -426,12 +622,182 @@ class ColorClueDetector:
         self.red_purity_min = red_purity_min
         self.max_solidity = max_solidity
         self.max_aspect = max_aspect
-        # Caché de OCR: si en el mismo sitio sigue habiendo exactamente la
-        # misma forma (un logo fijo), reutilizamos la lectura en vez de
-        # gastar 1-2 s por fotograma. Si la forma cambia (otra pista en el
-        # mismo hueco), la firma no coincide y se vuelve a leer.
-        self._cache: dict[tuple, tuple] = {}
+        # Reconocimiento de letras sueltas por silueta (sin Tesseract).
+        self.glyphs = glyphs if glyphs is not None else GlyphClassifier()
+        self.glyph_min_score = float(glyph_min_score)
+        self.glyph_min_margin = float(glyph_min_margin)
+        self.glyph_bar_min_score = float(glyph_bar_min_score)
+        # Tesseract tarda ~0,6 s por lectura. Para que el bucle no se
+        # atasque, como mucho se lanza una lectura nueva cada cierto tiempo;
+        # mientras tanto se sigue analizando por siluetas.
+        self.ocr_min_interval = float(ocr_min_interval)
+        self._last_ocr_t = -1e9
+        # OCR en segundo plano: Tesseract tarda ~0,6 s y bloquea el bucle. Con
+        # esto, el detector pide la lectura y sigue analizando fotogramas por
+        # silueta; cuando el resultado llega, se guarda en la caché de formas.
+        self.async_ocr = bool(async_ocr)
+        self._ocr_queue: Optional[queue.Queue] = None
+        self._ocr_thread: Optional[threading.Thread] = None
+        self._ocr_done: dict[bytes, dict] = {}
+        self._ocr_pending: set[bytes] = set()
+        self._ocr_lock = threading.Lock()
+        # Formas ya probadas: cada silueta se manda al OCR una sola vez.
+        # Sin esto, un adorno que el OCR no sabe leer se reintentaba en cada
+        # fotograma y dejaba sin turno a la pista de verdad.
+        self._ocr_tried: dict[tuple, float] = {}
+        # Caché de lecturas por FORMA, no por posición: las pistas se mueven
+        # por la pantalla y la firma de la palabra no cambia. Así el OCR se
+        # hace una vez por pista y los fotogramas siguientes son instantáneos.
+        self._cache: list[dict] = []
         self._cache_ttl = 300.0
+        # Máscara del fotograma anterior por color: sirve para saber si una
+        # mancha acaba de aparecer (pista) o ya estaba (logo fijo).
+        self._prev_masks: dict[str, np.ndarray] = {}
+
+    def _cache_lookup(
+        self, color: str, w: int, h: int, sig: np.ndarray, now: float
+    ) -> Optional[dict]:
+        for entry in self._cache:
+            if entry["color"] != color:
+                continue
+            if (now - entry["ts"]) > entry.get("ttl", self._cache_ttl):
+                continue
+            if abs(entry["w"] - w) > max(6, 0.30 * w):
+                continue
+            if abs(entry["h"] - h) > max(6, 0.30 * h):
+                continue
+            if self._same_shape(sig, entry["sig"]):
+                # Las lecturas negativas no se renuevan: así se reintentan
+                # pasado su tiempo por si el OCR tuvo un mal fotograma.
+                if entry.get("text"):
+                    entry["ts"] = now
+                return entry
+        return None
+
+    def _cache_store(
+        self,
+        color: str,
+        w: int,
+        h: int,
+        sig: np.ndarray,
+        text: str,
+        conf: float,
+        score: float,
+        now: float,
+        ttl: Optional[float] = None,
+    ) -> None:
+        self._cache.append(
+            {
+                "color": color,
+                "w": w,
+                "h": h,
+                "sig": sig,
+                "text": text,
+                "conf": conf,
+                "score": score,
+                "ts": now,
+                "ttl": self._cache_ttl if ttl is None else float(ttl),
+            }
+        )
+
+    # -- OCR en segundo plano ---------------------------------------------
+    def _ocr_start(self) -> None:
+        if self._ocr_thread is not None:
+            return
+        self._ocr_queue = queue.Queue(maxsize=1)
+        self._ocr_thread = threading.Thread(
+            target=self._ocr_worker, name="screenwatch-ocr", daemon=True
+        )
+        self._ocr_thread.start()
+
+    def _ocr_worker(self) -> None:
+        assert self._ocr_queue is not None
+        while True:
+            job = self._ocr_queue.get()
+            if job is None:
+                return
+            try:
+                text, conf = self.ocr.ocr_binary_text(job["sub"], allow_fallback=False)
+                text = re.sub(r"[^0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ]", "", text).strip()
+            except Exception:
+                text, conf = "", 0.0
+            job["text"] = text
+            job["conf"] = float(conf)
+            job.pop("sub", None)
+            with self._ocr_lock:
+                self._ocr_done[job["key"]] = job
+
+    def _ocr_submit(self, group: dict, sub: np.ndarray, w: int, h: int, sig: np.ndarray, now: float) -> None:
+        if len(self._ocr_pending) >= 1:
+            return
+        key = (group["color"], int(w), int(h), sig.tobytes())
+        if key in self._ocr_pending:
+            return
+        tried = self._ocr_tried.get(key)
+        if tried is not None and (now - tried) < 60.0:
+            return
+        self._ocr_start()
+        assert self._ocr_queue is not None
+        if len(self._ocr_tried) > 512:
+            self._ocr_tried = {
+                k: v for k, v in self._ocr_tried.items() if (now - v) < 60.0
+            }
+        self._ocr_tried[key] = now
+        labels = group["labels"]
+        glyphs: list[np.ndarray] = []
+        for comp in group["items"]:
+            crop = labels[
+                comp["y"] : comp["y"] + comp["h"], comp["x"] : comp["x"] + comp["w"]
+            ]
+            glyphs.append((crop == comp["id"]).astype(np.uint8) * 255)
+        job = {
+            "key": key,
+            "sub": sub.copy(),
+            "color": group["color"],
+            "w": int(w),
+            "h": int(h),
+            "sig": sig.copy(),
+            "glyphs": glyphs,
+            "ts": now,
+        }
+        try:
+            self._ocr_queue.put_nowait(job)
+        except queue.Full:
+            return
+        self._ocr_pending.add(key)
+
+    def _ocr_collect(self) -> None:
+        """Recoge las lecturas que ha terminado el OCR en segundo plano."""
+        if not self._ocr_done:
+            return
+        with self._ocr_lock:
+            done = self._ocr_done
+            self._ocr_done = {}
+        for key, job in done.items():
+            self._ocr_pending.discard(key)
+            text = job.get("text", "")
+            conf = job.get("conf", 0.0)
+            self._cache_store(
+                job["color"],
+                job["w"],
+                job["h"],
+                job["sig"],
+                text,
+                conf,
+                0.0,
+                job["ts"],
+                ttl=None if text else 45.0,
+            )
+            glyphs = job.get("glyphs") or []
+            if (
+                text
+                and self.glyphs is not None
+                and len(text) == len(glyphs)
+                and conf >= 70.0
+            ):
+                for glyph, char in zip(glyphs, text.upper()):
+                    self.glyphs.learn(glyph, char)
+
 
     # -- detección de grupos ----------------------------------------------
     def _components(self, mask: np.ndarray) -> tuple[list[dict], np.ndarray]:
@@ -491,9 +857,14 @@ class ColorClueDetector:
         for group in groups:
             items = group["items"]
             x, y, w, h = group["bbox"]
-            if w < 30 or h < 28 or w * h < self.min_group_area:
+            single = len(items) == 1
+            # Una letra suelta puede ser estrecha ("I", "L"), así que para un
+            # único trozo aceptamos grupos más pequeños que para una palabra.
+            min_w = 8 if single else 30
+            min_area = 700 if single else self.min_group_area
+            if w < min_w or h < 28 or w * h < min_area:
                 continue
-            if len(items) == 1 and (h < 40 or w < 10):
+            if single and (h < 40 or w < 6):
                 continue
 
             heights = [c["h"] for c in items]
@@ -507,8 +878,12 @@ class ColorClueDetector:
             if solidity < 0.16:
                 continue
             # Un bloque de color macizo (barra de progreso, cartel, prenda)
-            # no es texto: las letras tienen huecos y bordes.
-            if solidity > self.max_solidity:
+            # no es texto: las letras tienen huecos y bordes. La excepción
+            # son las letras que SON una barra ("I", "1"): estrechas y
+            # altas. Esas pasan al clasificador de siluetas, que exige un
+            # parecido muy alto y que la pista se mueva.
+            narrow_bar = single and (w / max(1, h)) < 0.55
+            if solidity > (1.0 if narrow_bar else self.max_solidity):
                 continue
             # Una franja muy ancha y baja es una barra, no una palabra.
             if (w / max(1, h)) > self.max_aspect:
@@ -554,14 +929,78 @@ class ColorClueDetector:
         return diff <= max(6, int(0.10 * a.size))
 
     # -- API ---------------------------------------------------------------
-    def detect(self, frame: np.ndarray) -> list[Word]:
+    def _read_shape(self, group: dict, sub: np.ndarray) -> tuple[str, float, float, bool]:
+        """Lee el grupo comparando cada letra con las tipografías conocidas.
+
+        Devuelve (texto, confianza, parecido, leido_por_silueta). Es rápido y
+        determinista, así que siempre se intenta antes que la caché y el OCR.
+        """
+        items = group["items"]
+        h, w = sub.shape[:2]
+        aspect = w / max(1, h)
+        if self.glyphs is None:
+            return "", 0.0, 0.0, False
+        # Letras separadas (una o varias): se reconocen por su silueta.
+        # Las letras unidas en un solo trozo necesitan el OCR.
+        if len(items) < 2 and aspect > 1.35:
+            return "", 0.0, 0.0, False
+        labels = group["labels"]
+        chars: list[str] = []
+        scores: list[float] = []
+        margins: list[float] = []
+        for comp in items:
+            crop = labels[
+                comp["y"] : comp["y"] + comp["h"], comp["x"] : comp["x"] + comp["w"]
+            ]
+            char, score, margin = self.glyphs.classify(
+                (crop == comp["id"]).astype(np.uint8) * 255
+            )
+            chars.append(char)
+            scores.append(float(score))
+            margins.append(float(margin))
+        if not all(chars) or min(scores) <= 0.0:
+            return "", 0.0, 0.0, False
+        for char, score, margin in zip(chars, scores, margins):
+            # "I" y "1" son una barra: se les exige más parecido porque
+            # cualquier barra roja se les parece. El resto de letras basta
+            # con que encajen bien.
+            limit = self.glyph_bar_min_score if char in ("I", "1") else self.glyph_min_score
+            if score < limit or margin < self.glyph_min_margin:
+                return "", 0.0, 0.0, False
+        conf = min(99.0, 62.0 + 40.0 * min(scores))
+        return "".join(chars), conf, float(min(scores)), True
+
+    def _read_ocr(self, sub: np.ndarray, now: float) -> tuple[str, float, bool]:
+        """Tesseract sobre el grupo (caro). Devuelve (texto, confianza, llamado)."""
+        if self.async_ocr:
+            return "", 0.0, False
+        if (now - self._last_ocr_t) < self.ocr_min_interval:
+            return "", 0.0, False
+        self._last_ocr_t = now
+        text, conf = self.ocr.ocr_binary_text(sub)
+        text = re.sub(r"[^0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ]", "", text).strip()
+        return text, float(conf), True
+
+
+
+    def detect(self, frame: np.ndarray, now: Optional[float] = None) -> list[Word]:
         # Reunimos los grupos prometedores de todos los colores activos.
+        self._ocr_collect()
         pool: list[dict] = []
         hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        frame_w = frame.shape[1]
         for color in self.colors:
             mask = color_mask(frame, color, hsv=hsv)
             if not np.any(mask):
+                self._prev_masks[color] = mask
                 continue
+            prev = self._prev_masks.get(color)
+            if prev is not None and prev.shape == mask.shape:
+                grown = cv2.dilate(prev, np.ones((7, 7), np.uint8))
+                new_pixels = cv2.bitwise_and(mask, cv2.bitwise_not(grown))
+            else:
+                new_pixels = None
+            self._prev_masks[color] = mask
             comps, labels = self._components(mask)
             if not comps:
                 continue
@@ -569,10 +1008,18 @@ class ColorClueDetector:
                 cand["color"] = color
                 cand["labels"] = labels
                 cx, cy, cw, ch = cand["bbox"]
-                # Una palabra cortada por el borde se lee mal ("ME" -> "VME").
-                # Esperamos a que entre entera en cuadro.
-                if cx <= 1 or (cx + cw) >= frame.shape[1] - 1:
-                    continue
+                # Una pista cortada por el borde no se descarta: se marca
+                # como parcial y se le exige más confianza al leerla. Así no
+                # se pierden las letras que entran o salen de cuadro.
+                cand["partial"] = cx <= 1 or (cx + cw) >= frame_w - 1
+                cand["novel"] = 0.0
+                if new_pixels is not None:
+                    ids = [c["id"] for c in cand["items"]]
+                    sub_new = new_pixels[cy : cy + ch, cx : cx + cw]
+                    sub_old = mask[cy : cy + ch, cx : cx + cw]
+                    total = int(np.count_nonzero(sub_old))
+                    if total:
+                        cand["novel"] = float(np.count_nonzero(sub_new)) / total
                 if color == "rojo" and self._red_purity(frame, cand, labels) < self.red_purity_min:
                     continue
                 pool.append(cand)
@@ -581,8 +1028,8 @@ class ColorClueDetector:
 
         # Solo hacemos OCR de los grupos con mejor pinta (coste controlado).
         pool.sort(key=lambda c: c["score"], reverse=True)
-        now = time.monotonic()
-        started = now
+        now = time.monotonic() if now is None else float(now)
+        started = time.monotonic()
         fresh_found: list[Word] = []
         cached_found: list[Word] = []
         attempts = 0
@@ -599,21 +1046,56 @@ class ColorClueDetector:
             x, y, w, h = group["bbox"]
             labels = group["labels"]
             ids = [c["id"] for c in items]
-            sub = np.isin(labels, ids).astype(np.uint8) * 255
-            sub = sub[y : y + h, x : x + w]
+            # Recortar ANTES de comparar: np.isin sobre el fotograma completo
+            # (2 millones de píxeles) costaba decenas de milisegundos por
+            # candidato y era el verdadero cuello de botella del bucle.
+            sub_labels = labels[y : y + h, x : x + w]
+            sub = np.isin(sub_labels, ids).astype(np.uint8) * 255
             sig = self._signature(sub)
-            key = (group["color"], x // 8, y // 8, w // 8, h // 8)
-            hit = self._cache.get(key)
+
+            # 1) Silueta: rápida y determinista. Si las letras se reconocen,
+            #    esta lectura manda (aunque el OCR dijera otra cosa antes).
             is_fresh = False
-            if hit and (now - hit[3]) < self._cache_ttl and self._same_shape(sig, hit[0]):
-                text, conf = hit[1], hit[2]
-                self._cache[key] = (hit[0], text, conf, now)
-            else:
-                attempts += 1
-                text, conf = self.ocr.ocr_binary_text(sub)
-                text = re.sub(r"[^0-9A-Za-zÁÉÍÓÚÜÑáéíóúüñ]", "", text).strip()
-                self._cache[key] = (sig, text, conf, now)
+            text, conf, shape_score, by_shape = self._read_shape(group, sub)
+            used_ocr = False
+            if not text:
+                # 2) ¿Misma forma que una lectura anterior de Tesseract? Da
+                #    igual que se haya movido: la firma no cambia.
+                hit = self._cache_lookup(group["color"], w, h, sig, now)
+                if hit is not None:
+                    text = hit["text"]
+                    conf = hit["conf"]
+                    shape_score = hit["score"]
+            if not text:
+                # 3) Tesseract. En modo en segundo plano solo se encarga el
+                #    trabajo; el resultado llegará a la caché en otro fotograma.
+                text, conf, called = self._read_ocr(sub, now)
+                if called:
+                    attempts += 1
+                if text:
+                    self._cache_store(
+                        group["color"], w, h, sig, text, conf, shape_score, now
+                    )
+                elif self.async_ocr:
+                    self._ocr_submit(group, sub, w, h, sig, now)
                 is_fresh = True
+                # La tipografía real del juego se aprende de las lecturas
+                # buenas del OCR: la próxima vez se reconoce al instante.
+                if (
+                    text
+                    and self.glyphs is not None
+                    and len(text) == len(items)
+                    and conf >= 70.0
+                ):
+                    for comp, char in zip(items, text.upper()):
+                        crop = labels[
+                            comp["y"] : comp["y"] + comp["h"],
+                            comp["x"] : comp["x"] + comp["w"],
+                        ]
+                        self.glyphs.learn(
+                            (crop == comp["id"]).astype(np.uint8) * 255, char
+                        )
+
             if not text or len(text) > 12:
                 continue
             if not re.search(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]", text):
@@ -628,10 +1110,20 @@ class ColorClueDetector:
                 aspect = w / max(1, h)
                 if conf < 90.0 or solidity > 0.70 or not (0.6 <= aspect <= 3.2):
                     continue
-            # Una letra suelta exige más confianza que una palabra.
-            needed = max(self.min_conf, 88.0) if len(text) == 1 else self.min_conf
-            if conf < needed:
-                continue
+            # Una letra suelta leída por OCR exige más confianza que una
+            # palabra. Las que lee el clasificador de siluetas ya vienen
+            # filtradas por parecido y no necesitan este umbral.
+            if shape_score <= 0.0:
+                needed = max(self.min_conf, 88.0) if len(text) == 1 else self.min_conf
+                if conf < needed:
+                    continue
+            # Cortada por el borde: solo la aceptamos si es muy clara.
+            if group["partial"]:
+                if shape_score > 0.0:
+                    if shape_score < max(self.glyph_min_score, 0.82):
+                        continue
+                elif conf < max(self.min_conf, 90.0) or len(text) < 2:
+                    continue
             word = Word(
                 text=text.upper(),
                 conf=float(conf),
@@ -641,6 +1133,8 @@ class ColorClueDetector:
                 h=h,
                 source="clue",
                 color=group["color"],
+                score=float(shape_score),
+                novel=float(group.get("novel", 0.0)),
             )
             if is_fresh:
                 fresh_found.append(word)
@@ -652,13 +1146,12 @@ class ColorClueDetector:
                 break
 
         if len(self._cache) > 256:
-            self._cache = {
-                k: v for k, v in self._cache.items() if (now - v[3]) < self._cache_ttl
-            }
+            self._cache = [e for e in self._cache if (now - e["ts"]) < self._cache_ttl]
 
         found = fresh_found + cached_found
         found.sort(key=lambda word: (word.conf, word.w * word.h), reverse=True)
         return found[: self.max_groups + 2]
+
 
 
 # ---------------------------------------------------------------------------
@@ -683,7 +1176,7 @@ class WordTracker:
         clue_cooldown: float = 8.0,
         clue_min_conf: float = 85.0,
         clue_single_min_conf: float = 90.0,
-        clue_instant_conf: float = 92.0,
+        clue_instant_conf: float = 90.0,
         clue_max_age: float = 15.0,
         clue_repeat_cooldown: float = 90.0,
         clue_static_after: float = 30.0,
@@ -813,7 +1306,10 @@ class WordTracker:
                 "norm": norm,
                 "conf": [word.conf],
                 "box": word.box,
+                "first_box": word.box,
+                "last_box": word.box,
                 "color": word.color,
+                "novel": word.novel,
                 "first_t": t,
                 "last_t": t,
                 "count": 1,
@@ -822,20 +1318,48 @@ class WordTracker:
             self._clue_pending[norm] = pending
         else:
             pending = self._clue_pending[match_key]
-            pending["last_t"] = t
-            pending["count"] += 1
-            pending["conf"].append(word.conf)
-            # La caja se refresca con el avistamiento actual: la palabra puede
-            # haberse movido y el recorte debe mostrar dónde está ahora.
-            pending["box"] = word.box
-            pending["color"] = word.color or pending["color"]
-            # Si aparece una versión más larga (p. ej. "TE" -> "ETE"), nos
-            # quedamos con la más informativa.
-            if len(norm) > len(pending["norm"]):
+            # Dos manchas estáticas distintas con el mismo texto (dos "I" del
+            # decorado) no son una pista que se mueve. Si el salto es grande
+            # y la mancha no acaba de aparecer, es otro objeto: se empieza de
+            # cero en vez de acumular avistamientos.
+            lx, ly = pending["last_box"][0], pending["last_box"][1]
+            bx, by = word.box[0], word.box[1]
+            jump = abs(bx - lx) + abs(by - ly)
+            size = max(pending["box"][2], pending["box"][3], 1)
+            if jump > 2.5 * size and word.novel < 0.3:
                 del self._clue_pending[match_key]
-                pending["text"] = word.text
-                pending["norm"] = norm
+                pending = {
+                    "text": word.text,
+                    "norm": norm,
+                    "conf": [word.conf],
+                    "box": word.box,
+                    "first_box": word.box,
+                    "last_box": word.box,
+                    "color": word.color,
+                    "novel": word.novel,
+                    "first_t": t,
+                    "last_t": t,
+                    "count": 1,
+                    "logged_t": -1e9,
+                }
                 self._clue_pending[norm] = pending
+            else:
+                pending["last_t"] = t
+                pending["count"] += 1
+                pending["conf"].append(word.conf)
+                # La caja se refresca con el avistamiento actual: la palabra puede
+                # haberse movido y el recorte debe mostrar dónde está ahora.
+                pending["last_box"] = pending["box"]
+                pending["box"] = word.box
+                pending["color"] = word.color or pending["color"]
+                pending["novel"] = max(pending.get("novel", 0.0), word.novel)
+                # Si aparece una versión más larga (p. ej. "TE" -> "ETE"), nos
+                # quedamos con la más informativa.
+                if len(norm) > len(pending["norm"]):
+                    del self._clue_pending[match_key]
+                    pending["text"] = word.text
+                    pending["norm"] = norm
+                    self._clue_pending[norm] = pending
 
         avg_conf = sum(pending["conf"]) / len(pending["conf"])
         needed = self.clue_single_min_conf if len(pending["norm"]) == 1 else self.clue_min_conf
@@ -843,6 +1367,18 @@ class WordTracker:
         needed_count = self.clue_stable
         if len(norm) >= 2 and word.conf >= self.clue_instant_conf:
             needed_count = 1
+        # "I" y "1" son una barra: cualquier barra roja del decorado se les
+        # parece. Se piden más avistamientos antes de anunciarlas.
+        if len(pending["norm"]) == 1 and pending["norm"] in ("I", "1"):
+            needed_count = max(needed_count, 3)
+        # Una pista de verdad se mueve por la pantalla o acaba de aparecer;
+        # un logo, un cartel o un marcador fijo no. Este filtro vale para
+        # cualquier texto, no solo para las letras sueltas.
+        fx, fy = pending["first_box"][0], pending["first_box"][1]
+        bx, by = pending["box"][0], pending["box"][1]
+        moved = abs(bx - fx) + abs(by - fy) >= 8
+        if not moved and pending.get("novel", 0.0) < 0.35:
+            return None
         if (
             pending["count"] >= needed_count
             and avg_conf >= needed
@@ -860,6 +1396,7 @@ class WordTracker:
                 source="clue",
                 color=pending["color"],
                 timestamp=t,
+                score=float(word.score),
             )
         return None
 
