@@ -252,6 +252,9 @@ El detector de pistas:
 2. En el rojo exige además **rojo puro de rótulo** (brillante, con verde y
    azul casi nulos). Una caja de regalo, una casa decorativa, una prenda o la
    piel también son rojizas, pero con sombras: se descartan sin gastar OCR.
+   En **naranja y amarillo** se exige un color **vivo y plano** (saturación y
+   brillo altos): así no cuelan la piel, la madera ni los tonos apagados del
+   decorado.
 3. Agrupa las manchas que parecen **letras de la misma palabra** (alturas
    parecidas, misma línea, relleno suficiente) y no mezcla una mota pequeña
    con las letras. Admite letras sueltas y palabras de varias letras. Si la
@@ -262,13 +265,16 @@ El detector de pistas:
    cuestión de milisegundos, así que se prueba en todos los fotogramas. El
    **OCR de Tesseract** queda como respaldo y se ejecuta en un **hilo de
    fondo**: el bucle sigue analizando mientras llega la lectura, y las zonas
-   que no cambian (logos fijos) se leen una vez y se reutilizan.
+   que no cambian (logos fijos) se leen una vez y se reutilizan. Solo se
+   aprende una letra suelta cuando el OCR está **muy seguro (≥ 95 %)**, para
+   que un adorno mal leído no contamine las plantillas.
 5. Pasa el resultado por el **seguimiento**: una pista debe **moverse** al
    menos 8 px desde donde apareció (o ser claramente nueva) para anunciarse,
-   de modo que los logos y carteles fijos no cuentan. Normalmente se piden dos
-   avistamientos; si la lectura es **muy clara (≥ 90 %)** se anuncia al
-   primer avistamiento. Las barras sueltas (`I`, `1`) son muy fáciles de
-   confundir con adornos, así que piden tres avistamientos y más parecido.
+   de modo que los logos y carteles fijos no cuentan. Las palabras de dos o
+   más letras se anuncian al primer avistamiento si la lectura es **muy clara
+   (≥ 90 %)**; las letras sueltas siempre piden **dos avistamientos**, porque
+   un adorno del decorado puede parecerse a una letra. Las barras sueltas
+   (`I`, `1`) piden tres y más parecido.
 6. **Ignora los textos fijos del plató** (logos, carteles, marcadores): un
    texto que lleva mucho tiempo seguido en pantalla se marca como parte del
    decorado y no se vuelve a anunciar. Solo se anuncian los textos que

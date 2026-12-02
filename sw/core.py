@@ -789,11 +789,15 @@ class ColorClueDetector:
                 ttl=None if text else 45.0,
             )
             glyphs = job.get("glyphs") or []
+            # Igual que en el camino síncrono: una letra suelta solo se
+            # aprende si el OCR está seguro, para no contaminar las plantillas
+            # con formas del decorado.
+            min_learn_conf = 95.0 if len(text) == 1 else 70.0
             if (
                 text
                 and self.glyphs is not None
                 and len(text) == len(glyphs)
-                and conf >= 70.0
+                and conf >= min_learn_conf
             ):
                 for glyph, char in zip(glyphs, text.upper()):
                     self.glyphs.learn(glyph, char)
@@ -916,6 +920,25 @@ class ColorClueDetector:
         return float(np.count_nonzero(pure & sub)) / n
 
     @staticmethod
+    def _vivid(hsv: np.ndarray, cand: dict, labels: np.ndarray) -> bool:
+        """¿El grupo es de un color vivo y plano (no piel, madera o sombra)?
+
+        En naranja y amarillo la piel y los tonos madera caen dentro de la
+        banda de color, pero son más apagados: su saturación mediana ronda
+        190 y su brillo es bajo. Un rótulo de verdad es casi puro (S≈255).
+        Se mira la mediana para no depender de unos pocos píxeles del borde.
+        """
+        x, y, w, h = cand["bbox"]
+        ids = [c["id"] for c in cand["items"]]
+        sub = np.isin(labels[y : y + h, x : x + w], ids)
+        if not np.any(sub):
+            return False
+        crop = hsv[y : y + h, x : x + w]
+        s = crop[:, :, 1][sub]
+        v = crop[:, :, 2][sub]
+        return float(np.median(s)) >= 200.0 and float(np.median(v)) >= 140.0
+
+    @staticmethod
     def _signature(sub: np.ndarray) -> np.ndarray:
         """Huella barata de la forma del texto (16x8 binario)."""
         small = cv2.resize(sub, (16, 8), interpolation=cv2.INTER_AREA)
@@ -1022,6 +1045,12 @@ class ColorClueDetector:
                         cand["novel"] = float(np.count_nonzero(sub_new)) / total
                 if color == "rojo" and self._red_purity(frame, cand, labels) < self.red_purity_min:
                     continue
+                # La piel y la madera también caen en naranja/amarillo: si el
+                # color no es vivo y plano, no es un rótulo.
+                if color in ("naranja", "amarillo") and not self._vivid(
+                    hsv, cand, labels
+                ):
+                    continue
                 pool.append(cand)
         if not pool:
             return []
@@ -1081,11 +1110,15 @@ class ColorClueDetector:
                 is_fresh = True
                 # La tipografía real del juego se aprende de las lecturas
                 # buenas del OCR: la próxima vez se reconoce al instante.
+                # Con una sola letra hay que ser muy exigente: Tesseract lee
+                # adornos como "g" al 76 % y, si se aprende esa forma, el
+                # clasificador empieza a ver "G" por todas partes.
+                min_learn_conf = 95.0 if len(text) == 1 else 70.0
                 if (
                     text
                     and self.glyphs is not None
                     and len(text) == len(items)
-                    and conf >= 70.0
+                    and conf >= min_learn_conf
                 ):
                     for comp, char in zip(items, text.upper()):
                         crop = labels[
@@ -1363,14 +1396,18 @@ class WordTracker:
 
         avg_conf = sum(pending["conf"]) / len(pending["conf"])
         needed = self.clue_single_min_conf if len(pending["norm"]) == 1 else self.clue_min_conf
-        # Un avistamiento único basta si la lectura es de altísima confianza.
+        # Un avistamiento único basta si la lectura es de altísima confianza,
+        # pero solo para palabras de dos o más letras: una letra suelta es
+        # mucho más fácil de confundir con un adorno del decorado.
         needed_count = self.clue_stable
         if len(norm) >= 2 and word.conf >= self.clue_instant_conf:
             needed_count = 1
-        # "I" y "1" son una barra: cualquier barra roja del decorado se les
-        # parece. Se piden más avistamientos antes de anunciarlas.
-        if len(pending["norm"]) == 1 and pending["norm"] in ("I", "1"):
-            needed_count = max(needed_count, 3)
+        if len(norm) == 1:
+            needed_count = max(needed_count, 2)
+            # "I" y "1" son una barra: cualquier barra del decorado se les
+            # parece. Se piden aún más avistamientos antes de anunciarlas.
+            if norm in ("I", "1"):
+                needed_count = 3
         # Una pista de verdad se mueve por la pantalla o acaba de aparecer;
         # un logo, un cartel o un marcador fijo no. Este filtro vale para
         # cualquier texto, no solo para las letras sueltas.

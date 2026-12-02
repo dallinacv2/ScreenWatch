@@ -108,6 +108,53 @@ def _check_false_positives() -> list[str]:
     return leaked
 
 
+def _warm_letter(color: tuple[int, int, int], frames: int = 6) -> list[np.ndarray]:
+    """Letra "O" con un color cálido (BGR), moviéndose por la pantalla."""
+    out: list[np.ndarray] = []
+    for i in range(frames):
+        img = np.zeros((720, 1280, 3), np.uint8)
+        img[:] = (40, 40, 45)
+        cv2.putText(
+            img,
+            "O",
+            (400 + i * 40, 400 + i * 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            3.4,
+            color,
+            14,
+        )
+        out.append(img)
+    return out
+
+
+def _check_warm_colors() -> tuple[list[str], list[str]]:
+    """Naranja/amarillo: el color vivo se lee y la piel/madera se rechazan."""
+    ocr = OcrEngine(lang="eng", min_conf=65.0)
+    found: list[str] = []
+    leaked: list[str] = []
+    cases = [
+        ("naranja vivo", (0, 140, 255), True),   # S=255, V=255
+        ("piel", (44, 111, 170), False),         # S=189, V=170
+        ("madera", (17, 62, 122), False),        # S=219, V=122
+    ]
+    for name, color, should_detect in cases:
+        detector = ColorClueDetector(
+            ocr, colors="naranja,amarillo", max_ocr=4
+        )
+        tracker = WordTracker(stable=2, clue_stable=2, clue_cooldown=8.0)
+        texts: list[str] = []
+        t = 0.0
+        for frame in _warm_letter(color):
+            for event in tracker.update(detector.detect(frame), t):
+                texts.append(event.text.upper())
+            t += 0.25
+        if should_detect:
+            found.append(f"{name}->{texts[0] if texts else 'nada'}")
+        else:
+            leaked.extend(f"{name}: {text}" for text in texts)
+    return found, leaked
+
+
 def _moving_letter(letter: str, frames: int = 6) -> list[np.ndarray]:
     """Letra roja grande que se desplaza, como las pistas del juego."""
     out: list[np.ndarray] = []
@@ -174,12 +221,18 @@ def main(argv: list[str]) -> int:
     print(f"Letras sueltas: {letters}")
     print(f"Letras quietas: {letter_leaks or 'ninguna'}")
 
+    warm, warm_leaks = _check_warm_colors()
+    print(f"Colores cálidos: {warm}")
+    print(f"Piel/madera: {warm_leaks or 'ninguna'}")
+
     ok = (
         "ME" in me
         and "LI" in li
         and not leaked
         and not letter_leaks
+        and not warm_leaks
         and all(not item.endswith("nada") for item in letters)
+        and all(not item.endswith("nada") for item in warm)
     )
     if ok:
         print("\nRESULTADO: OK - ME, LI y letras sueltas detectadas; falsos positivos rechazados.")
