@@ -255,19 +255,26 @@ El detector de pistas:
    En **naranja y amarillo** se exige un color **vivo y plano** (saturación y
    brillo altos): así no cuelan la piel, la madera ni los tonos apagados del
    decorado.
-3. Agrupa las manchas que parecen **letras de la misma palabra** (alturas
-   parecidas, misma línea, relleno suficiente) y no mezcla una mota pequeña
-   con las letras. Admite letras sueltas y palabras de varias letras. Si la
-   palabra está **cortada por el borde** de la pantalla no se descarta: se
-   marca como parcial y se le exige algo más de claridad.
+3. Agrupa solo las manchas que parecen **letras de la misma palabra**
+   (alturas parecidas, misma línea, relleno suficiente y una separación menor
+   que ~0,6 veces la altura). Así un adorno rojo cercano no se pega a la pista
+   y no salen textos inventados. Admite letras sueltas y palabras de varias
+   letras. Si la palabra está **cortada por el borde** de la pantalla no se
+   descarta: se marca como parcial y se le exige algo más de claridad. Si el
+   trozo visible de una letra es tan pequeño que no se reconoce con seguridad,
+   se descarta antes que inventar una letra (una `G` cortada se leía `I`).
 4. Reconoce cada letra **por su silueta** comparándola con tipografías
-   gruesas (y con las formas reales que va aprendiendo del propio juego). Es
-   cuestión de milisegundos, así que se prueba en todos los fotogramas. El
-   **OCR de Tesseract** queda como respaldo y se ejecuta en un **hilo de
-   fondo**: el bucle sigue analizando mientras llega la lectura, y las zonas
-   que no cambian (logos fijos) se leen una vez y se reutilizan. Solo se
-   aprende una letra suelta cuando el OCR está **muy seguro (≥ 95 %)**, para
-   que un adorno mal leído no contamine las plantillas.
+   gruesas (y con las formas reales que va aprendiendo del propio juego). La
+   compara de dos maneras: con su **proporción real** y **estirada a un
+   cuadrado**, y también con el **trazo adelgazado**. Esto último es clave:
+   las letras del programa son mucho más gruesas que las tipografías normales
+   y una **`S` casi maciza** se confundía con una `B` o un `9`. Es cuestión de
+   milisegundos y se prueba en todos los fotogramas. El **OCR de Tesseract**
+   queda como respaldo y se ejecuta en un **hilo de fondo**: el bucle sigue
+   analizando mientras llega la lectura, y las zonas que no cambian (logos
+   fijos) se leen una vez y se reutilizan. Solo se aprende una letra suelta
+   cuando el OCR está **muy seguro (≥ 95 %)**, para que un adorno mal leído no
+   contamine las plantillas.
 5. Pasa el resultado por el **seguimiento**: una pista debe **moverse** al
    menos 8 px desde donde apareció (o ser claramente nueva) para anunciarse,
    de modo que los logos y carteles fijos no cuentan. Las palabras de dos o
@@ -279,7 +286,11 @@ El detector de pistas:
    texto que lleva mucho tiempo seguido en pantalla se marca como parte del
    decorado y no se vuelve a anunciar. Solo se anuncian los textos que
    **acaban de aparecer o se mueven**, y la misma pista no se repite durante
-   90 s.
+   90 s. Si en un mismo fotograma aparecen dos manchas con el mismo texto en
+   sitios distintos (por ejemplo el marcador fijo y una letra suelta), no se
+   suman: se tratan como objetos distintos. Y si la misma pista se lee de dos
+   formas casi idénticas en pocos segundos (`LI` y `LJ`, `ME` y `HE`), la
+   segunda no se anuncia: es la misma pista con una letra mal leída.
 
 ## Limitaciones
 
@@ -317,9 +328,12 @@ python tests/test_clip_regresion.py "C:\ruta\clip_20261125_223254.mp4"
 ```
 
 o doble clic en **`probar_clip.bat`**. Comprueba que en el clip se detectan
-**`ME`** y **`LI`**, que las letras sueltas (`A`, `L`, `I`, `CH`, `LA`, `ME`)
-se leen cuando se mueven y se rechazan cuando están quietas, y que no salen
-los falsos positivos típicos (cartel rojo, barra de progreso y prenda roja).
+**`ME`** y **`LI`**, que las letras sueltas (`A`, `L`, `I`, `CH`, `LA`, `ME`,
+`U`, `H`, `R`, `QU`, `UN`, `S`) se leen cuando se mueven y se rechazan cuando
+están quietas, que la **`S`** del vídeo nuevo se detecta a 5 FPS y a 2 FPS, y
+que no salen los falsos positivos típicos (cartel rojo, barra de progreso y
+prenda roja). Si no encuentra el vídeo nuevo, esa comprobación se omite sin
+hacer fallar el resto.
 
 También hay una evaluación rápida por ventanas de tiempo, con el ritmo real
 del modo en vivo:
@@ -339,6 +353,16 @@ Con el clip `clip_20261125_223254.mp4` (61 s, 1920×1080, rótulo rojo que entra
 por la izquierda) y el modo **`Rojo`** la app anuncia **`ME`** (93-95 %) y
 **`LI`** (88-95 %) y descarta el marcador de arriba a la izquierda, la caja de
 regalo dorada, la casita roja de la pared, la piel y la ropa. Se ha validado a
-**3 FPS** y a **5 FPS con OCR en segundo plano**: en ambos casos salen solo
-esas dos pistas, sin falsos positivos. Para que salga igual, vigila una
-ventana de **≥ 700 px de ancho**.
+**2 FPS** (modo vídeo), **3 FPS** y **5 FPS**, también con **OCR en segundo
+plano**: en todos los casos salen solo esas dos pistas, sin duplicados ni
+falsos positivos. Para que salga igual, vigila una ventana de **≥ 700 px de
+ancho**.
+
+Con el vídeo nuevo `2026-12-02 19-11-51.mp4` (11 s, 1280×720) la pista es una
+**`S` roja grande** (≈ 60×60 px) que vuela por la pantalla entre ~0,6 y
+~7,2 s. La app anuncia una única pista **`S`** (≈ 95 %) tanto a **5 FPS** como
+a **2 FPS** (modo vídeo) y no confunde con ella el marcador fijo de arriba a
+la derecha ni el icono rojo que lo acompaña. Antes de este ajuste la `S`,
+casi cuadrada y muy gruesa, se leía como `B`, `9`, `O` o `Q`; se corrigió
+comparando también la silueta **estirada a cuadrado** y con el **trazo
+adelgazado**, y dando prioridad a las letras sobre los dígitos.

@@ -125,6 +125,40 @@ def normalize(text: str) -> str:
     return text
 
 
+# Parejas que el clasificador confunde a menudo en tipografías gruesas: la
+# misma pista se lee "LI" y luego "LJ", o "ME" y "HE". Solo se usan durante
+# unos segundos para no confundir pistas distintas que se parezcan.
+_CONFUSABLE_PAIRS = frozenset(
+    {
+        ("I", "J"),
+        ("I", "L"),
+        ("I", "1"),
+        ("L", "1"),
+        ("O", "Q"),
+        ("O", "D"),
+        ("Q", "D"),
+        ("B", "8"),
+        ("G", "6"),
+        ("S", "5"),
+        ("Z", "2"),
+        ("U", "V"),
+        ("T", "7"),
+        ("A", "4"),
+    }
+)
+
+
+def _is_confusable(a: str, b: str) -> bool:
+    """¿Dos textos son la misma pista con una sola letra mal leída?"""
+    if len(a) != len(b) or len(a) < 2:
+        return False
+    diffs = [(x, y) for x, y in zip(a, b) if x != y]
+    if len(diffs) != 1:
+        return False
+    x, y = diffs[0]
+    return (x, y) in _CONFUSABLE_PAIRS or (y, x) in _CONFUSABLE_PAIRS
+
+
 def clean_ocr_text(text: str) -> str:
     """Limpia el texto que devuelve Tesseract para mostrarlo."""
     text = text.replace("|", "I").replace("¦", "I")
@@ -366,13 +400,20 @@ class GlyphClassifier:
         "calibrib.ttf",
     )
 
-    def __init__(self, size: int = 32, max_per_char: int = 16) -> None:
+    def __init__(self, size: int = 64, max_per_char: int = 16) -> None:
         self.size = int(size)
         self.max_per_char = int(max_per_char)
         self.templates: dict[str, list[np.ndarray]] = {}
         self._loaded = False
         self._matrix: Optional[np.ndarray] = None
+        self._matrix_sq: Optional[np.ndarray] = None
+        self._matrix_f32: Optional[np.ndarray] = None
+        self._matrix_sq_f32: Optional[np.ndarray] = None
+        self._ink_f32: Optional[np.ndarray] = None
+        self._ink_sq_f32: Optional[np.ndarray] = None
         self._chars: list[str] = []
+        self._char_order: list[str] = []
+        self._char_starts: Optional[np.ndarray] = None
         self._by_char: dict[str, np.ndarray] = {}
         self._class_cache: dict[bytes, tuple[str, float, float]] = {}
         self._dirty = True
@@ -400,12 +441,18 @@ class GlyphClassifier:
                     ImageDraw.Draw(img).text((20, 20), ch, fill=255, font=font)
                 except Exception:
                     continue
-                norm = self._normalize((np.asarray(img) > 96).astype(np.uint8) * 255)
+                mask = (np.asarray(img) > 96).astype(np.uint8) * 255
+                norm = self._normalize(mask)
                 if norm is not None:
                     self.templates.setdefault(ch, []).append(norm)
 
-    def _normalize(self, glyph: np.ndarray) -> Optional[np.ndarray]:
-        """Recorta la letra y la lleva a una rejilla de 32x32 sin deformarla."""
+    def _normalize(self, glyph: np.ndarray, square: bool = False) -> Optional[np.ndarray]:
+        """Recorta la letra y la lleva a la rejilla interna del clasificador.
+
+        Con ``square=False`` conserva la proporción (una "I" queda fina y una
+        "O" redonda). Con ``square=True`` estira la letra a un cuadrado, que
+        reconoce mejor las tipografías muy anchas de algunas pistas.
+        """
         ys, xs = np.where(glyph > 0)
         if len(ys) == 0:
             return None
@@ -414,9 +461,12 @@ class GlyphClassifier:
         if h < 4 or w < 2:
             return None
         inner = self.size - 4
-        scale = inner / float(h)
-        nw = max(1, min(self.size - 2, int(round(w * scale))))
-        nh = max(1, min(inner, int(round(h * scale))))
+        if square:
+            nw = nh = inner
+        else:
+            scale = inner / float(h)
+            nw = max(1, min(self.size - 2, int(round(w * scale))))
+            nh = max(1, min(inner, int(round(h * scale))))
         small = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA)
         out = np.zeros((self.size, self.size), np.uint8)
         y0 = (self.size - nh) // 2
@@ -425,24 +475,58 @@ class GlyphClassifier:
         return (out > 96).astype(np.uint8)
 
     def _build_matrix(self) -> None:
-        """Aplana las plantillas en una matriz para comparar todas de golpe."""
+        """Aplana las plantillas en dos matrices para comparar todas de golpe."""
         rows: list[np.ndarray] = []
+        rows_sq: list[np.ndarray] = []
         chars: list[str] = []
         for ch, tpls in self.templates.items():
             for tpl in tpls:
                 rows.append(tpl.reshape(-1))
+                # La plantilla guardada conserva la proporción: recortamos su
+                # tinta y la estiramos para obtener la versión cuadrada.
+                ys, xs = np.where(tpl > 0)
+                if len(ys) == 0:
+                    sq = tpl
+                else:
+                    inner = self.size - 4
+                    piece = tpl[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
+                    piece = cv2.resize(
+                        piece, (inner, inner), interpolation=cv2.INTER_NEAREST
+                    )
+                    canvas = np.zeros((self.size, self.size), np.uint8)
+                    canvas[2 : 2 + inner, 2 : 2 + inner] = piece
+                    sq = canvas
+                rows_sq.append(sq.reshape(-1))
                 chars.append(ch)
         if not rows:
             self._matrix = None
+            self._matrix_sq = None
+            self._matrix_f32 = None
+            self._matrix_sq_f32 = None
             self._chars = []
+            self._char_order = []
+            self._char_starts = None
             return
         self._matrix = np.asarray(rows, dtype=np.uint8)
+        self._matrix_sq = np.asarray(rows_sq, dtype=np.uint8)
+        # float32 para que numpy use BLAS: con int32 la comparación era mucho
+        # más lenta y bajaba el ritmo del modo en vivo.
+        self._matrix_f32 = self._matrix.astype(np.float32)
+        self._matrix_sq_f32 = self._matrix_sq.astype(np.float32)
+        self._ink_f32 = self._matrix_f32.sum(axis=1, dtype=np.float32)
+        self._ink_sq_f32 = self._matrix_sq_f32.sum(axis=1, dtype=np.float32)
         self._chars = chars
         self._by_char = {}
+        self._char_order = []
+        self._char_starts = []
         for ch in self.templates:
-            self._by_char[ch] = np.asarray(
-                [i for i, c in enumerate(chars) if c == ch], dtype=np.int32
-            )
+            idxs = [i for i, c in enumerate(chars) if c == ch]
+            if not idxs:
+                continue
+            self._by_char[ch] = np.asarray(idxs, dtype=np.int32)
+            self._char_order.append(ch)
+            self._char_starts.append(idxs[0])
+        self._char_starts = np.asarray(self._char_starts, dtype=np.int32)
         self._dirty = False
 
     def classify(self, glyph: np.ndarray) -> tuple[str, float, float]:
@@ -461,24 +545,78 @@ class GlyphClassifier:
             self._build_matrix()
         if self._matrix is None:
             return "", 0.0, 0.0
-        flat = norm.reshape(-1).astype(np.int32)
-        inter = self._matrix.astype(np.int32) @ flat
-        union = self._matrix.sum(axis=1, dtype=np.int32) + int(flat.sum()) - inter
-        union = np.maximum(union, 1)
-        scores = inter / union
-        scored: list[tuple[float, str]] = []
-        for ch, idxs in self._by_char.items():
-            scored.append((float(scores[idxs].max()), ch))
+        # Se prueba la letra tal cual (proporción real) y estirada a cuadrado:
+        # así una tipografía ancha no compite en desventaja con las estrechas.
+        # Además se prueba con el trazo adelgazado (erosión), porque las
+        # pistas del programa son mucho más gruesas que las tipografías y, sin
+        # esto, una "S" casi maciza se parecía a una "B" o a un "9".
+        best_per_char = np.full(len(self._char_order), -1.0, dtype=np.float32)
+        seen_queries: set[bytes] = set()
+        variants: list[np.ndarray] = [glyph]
+        current = glyph
+        kernel = np.ones((3, 3), np.uint8)
+        for _ in range(2):
+            if not np.any(current):
+                break
+            current = cv2.erode(current, kernel)
+            if not np.any(current):
+                break
+            variants.append(current)
+        for mask in variants:
+            for square in (False, True):
+                query_norm = self._normalize(mask, square=square)
+                if query_norm is None:
+                    continue
+                query = query_norm.reshape(-1).astype(np.float32)
+                token = query.tobytes()
+                if token in seen_queries:
+                    continue
+                seen_queries.add(token)
+                matrix = self._matrix_sq_f32 if square else self._matrix_f32
+                ink = self._ink_sq_f32 if square else self._ink_f32
+                if matrix is None or ink is None or self._char_starts is None:
+                    continue
+                inter = matrix @ query
+                union = np.maximum(ink + float(query.sum()) - inter, 1.0)
+                scores = inter / union
+                # Cada carácter ocupa filas contiguas: el máximo por letra se
+                # saca de una sola pasada, sin recorrer 36 grupos en Python.
+                per_char = np.maximum.reduceat(scores, self._char_starts)
+                np.maximum(best_per_char, per_char, out=best_per_char)
+        scored: list[tuple[float, str]] = sorted(
+            (
+                (float(best_per_char[i]), ch)
+                for i, ch in enumerate(self._char_order)
+                if best_per_char[i] >= 0.0
+            ),
+            reverse=True,
+        )
         if not scored:
             return "", 0.0, 0.0
-        scored.sort(reverse=True)
-        margin = scored[0][0] - (scored[1][0] if len(scored) > 1 else 0.0)
+        # Las pistas son letras. Si la mejor lectura es un dígito, pero una
+        # letra se le parece casi igual (5→S, 8→B, 0→O...), vale la letra:
+        # una "S" muy ancha y gruesa se parece a una "B" y a un "9" a la vez.
+        letters = [item for item in scored if item[1].isalpha()]
+        if scored[0][1].isdigit() and letters and letters[0][0] >= scored[0][0] - 0.06:
+            digit = scored[0]
+            scored[0] = letters[0]
+            scored.remove(letters[0])
+            scored.insert(1, digit)
+        # La ventaja se mide contra la mejor alternativa que también sea letra
+        # (si la mejor opción es una letra): los dígitos no deben hacer que se
+        # rechace una pista perfectamente válida.
+        if scored[0][1].isalpha():
+            rival = next((s for s, ch in scored[1:] if ch.isalpha()), 0.0)
+            margin = scored[0][0] - rival
+        else:
+            margin = scored[0][0] - (scored[1][0] if len(scored) > 1 else 0.0)
         # "I" y "1" (o "O" y "0") son casi idénticas en tipografías gruesas.
         # Las pistas son letras: en un empate técnico nos quedamos con la letra.
         if len(scored) > 1 and margin < 0.06:
             prefer_letter = {
                 "1": "I",
                 "0": "O",
+                "9": "G",
                 "5": "S",
                 "8": "B",
                 "2": "Z",
@@ -839,7 +977,10 @@ class ColorClueDetector:
                 # el grupo entero por "alturas diferentes".
                 if max(gh, h) > 2.4 * max(1, min(gh, h)):
                     continue
-                gap = 0.9 * max(gh, h)
+                # La separación entre letras de una misma palabra es pequeña.
+                # Con un hueco demasiado grande se pegaban a la pista adornos
+                # rojos del decorado y salían textos inventados ("JS").
+                gap = 0.6 * max(gh, h)
                 if x <= gx + gw + gap and x + w >= gx - gap:
                     group["items"].append(comp)
                     nx = min(gx, x)
@@ -1153,7 +1294,10 @@ class ColorClueDetector:
             # Cortada por el borde: solo la aceptamos si es muy clara.
             if group["partial"]:
                 if shape_score > 0.0:
-                    if shape_score < max(self.glyph_min_score, 0.82):
+                    # Las letras cortadas por el borde entran a medias: si el
+                    # trozo visible no encaja con claridad, se descarta antes
+                    # que inventar una letra (una "G" cortada se leía "I").
+                    if shape_score < max(self.glyph_min_score, 0.85):
                         continue
                 elif conf < max(self.min_conf, 90.0) or len(text) < 2:
                     continue
@@ -1212,6 +1356,7 @@ class WordTracker:
         clue_instant_conf: float = 90.0,
         clue_max_age: float = 15.0,
         clue_repeat_cooldown: float = 90.0,
+        clue_variant_window: float = 10.0,
         clue_static_after: float = 30.0,
         clue_static_gap: float = 20.0,
         generic_cooldown: float = 1e9,
@@ -1230,6 +1375,7 @@ class WordTracker:
         # lleva mucho tiempo seguido, se ignora.
         self.clue_max_age = float(clue_max_age)
         self.clue_repeat_cooldown = float(clue_repeat_cooldown)
+        self.clue_variant_window = float(clue_variant_window)
         self.clue_static_after = float(clue_static_after)
         self.clue_static_gap = float(clue_static_gap)
         self.generic_cooldown = float(generic_cooldown)
@@ -1283,7 +1429,23 @@ class WordTracker:
                 events.append(replace(word, timestamp=t))
         return events
 
+    def _recent_variant(self, norm: str, t: float) -> bool:
+        """¿Ya se anunció hace poco una lectura casi idéntica de esta pista?"""
+        for other, info in self._clue_seen.items():
+            if other == norm:
+                continue
+            if (t - info.get("logged_t", -1e9)) >= self.clue_variant_window:
+                continue
+            if _is_confusable(norm, other):
+                return True
+        return False
+
     def _update_clue(self, word: Word, norm: str, t: float) -> Optional[Word]:
+        # El clasificador a veces duda entre letras casi iguales: la misma
+        # pista puede leerse "LI" y luego "LJ". Si una variante casi idéntica
+        # se anunció hace muy poco, es la misma pista: no se repite.
+        if self._recent_variant(norm, t):
+            return None
         # Historial por texto: distingue una pista que acaba de aparecer de
         # un logo/cartel que lleva toda la sesión en pantalla.
         seen = self._clue_seen.get(norm)
@@ -1351,10 +1513,16 @@ class WordTracker:
             self._clue_pending[norm] = pending
         else:
             pending = self._clue_pending[match_key]
-            # Dos manchas estáticas distintas con el mismo texto (dos "I" del
-            # decorado) no son una pista que se mueve. Si el salto es grande
-            # y la mancha no acaba de aparecer, es otro objeto: se empieza de
-            # cero en vez de acumular avistamientos.
+            # Si este texto ya se contó en este mismo fotograma en otro sitio,
+            # son dos objetos distintos (el marcador fijo y una letra suelta):
+            # no se suman como avistamientos de la misma pista.
+            if abs(pending["last_t"] - t) < 1e-6:
+                return None
+            # Dos manchas distintas con el mismo texto (el marcador fijo y una
+            # letra que se lee igual en otro sitio) no son la misma pista. Si
+            # el salto es grande y no acaba de aparecer, es otro objeto: se
+            # empieza de cero en vez de acumular avistamientos y anunciar una
+            # pista que en realidad no se movió.
             lx, ly = pending["last_box"][0], pending["last_box"][1]
             bx, by = word.box[0], word.box[1]
             jump = abs(bx - lx) + abs(by - ly)

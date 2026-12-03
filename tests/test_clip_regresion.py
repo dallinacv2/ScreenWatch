@@ -1,10 +1,12 @@
 """Prueba de regresion de ScreenWatch con el clip de referencia.
 
-Comprueba dos cosas, sin depender de que salga una pista en vivo:
+Comprueba, sin depender de que salga una pista en vivo:
 
 1. En el clip real se detectan las pistas conocidas ``ME`` y ``LI``.
 2. Los falsos positivos tipicos (cartel rojo, barra de progreso y prenda
    roja) se rechazan.
+3. En el video nuevo la letra ``S`` que vuela por la pantalla se detecta,
+   tambien a 2 FPS (modo video), sin anunciar el marcador fijo.
 
 Uso:
     python tests/test_clip_regresion.py ["C:\\ruta\\al\\clip.mp4"]
@@ -34,6 +36,14 @@ DEFAULT_CLIPS = [
         "Telegram Desktop",
         "clip_20261125_223254.mp4",
     ),
+]
+
+# Video nuevo: una "S" roja grande vuela por la pantalla mientras el marcador
+# del programa (arriba a la derecha) se queda fijo. Debe salir solo la "S".
+NEW_CLIPS = [
+    os.path.join(os.path.expanduser("~"), "Videos", "2026-12-02 19-11-51.mp4"),
+    os.path.join(os.path.expanduser("~"), "Downloads", "2026-12-02 19-11-51.mp4"),
+    os.path.join(os.path.expanduser("~"), "Desktop", "2026-12-02 19-11-51.mp4"),
 ]
 
 
@@ -179,7 +189,7 @@ def _check_single_letters() -> tuple[list[str], list[str]]:
     ocr = OcrEngine(lang="eng", min_conf=65.0)
     found: list[str] = []
     leaked: list[str] = []
-    for letter in ("A", "L", "I", "CH", "LA", "ME"):
+    for letter in ("A", "L", "I", "CH", "LA", "ME", "U", "H", "R", "QU", "UN", "S"):
         detector = ColorClueDetector(ocr, colors="rojo", max_ocr=4)
         tracker = WordTracker(stable=2, clue_stable=2, clue_cooldown=8.0)
         t = 0.0
@@ -205,6 +215,17 @@ def _check_single_letters() -> tuple[list[str], list[str]]:
     return found, leaked
 
 
+def _check_s_video() -> tuple[bool, str]:
+    """La pista "S" del video nuevo, a 5 FPS y a 2 FPS (modo video)."""
+    clip = next((path for path in NEW_CLIPS if os.path.isfile(path)), "")
+    if not clip:
+        return True, "omitido (no encuentro el video nuevo)"
+    live = _detect_window(clip, 0.0, 6.0, fps=5.0)
+    video = _detect_window(clip, 0.0, 6.0, fps=2.0)
+    ok = live == ["S"] and video == ["S"]
+    return ok, f"5 FPS={live or 'nada'}  2 FPS={video or 'nada'}  ({os.path.basename(clip)})"
+
+
 def main(argv: list[str]) -> int:
     clip = _find_clip(argv)
     print(f"Clip: {clip}")
@@ -225,6 +246,9 @@ def main(argv: list[str]) -> int:
     print(f"Colores cálidos: {warm}")
     print(f"Piel/madera: {warm_leaks or 'ninguna'}")
 
+    s_ok, s_detail = _check_s_video()
+    print(f"Vídeo de la pista S: {s_detail}")
+
     ok = (
         "ME" in me
         and "LI" in li
@@ -233,9 +257,13 @@ def main(argv: list[str]) -> int:
         and not warm_leaks
         and all(not item.endswith("nada") for item in letters)
         and all(not item.endswith("nada") for item in warm)
+        and s_ok
     )
     if ok:
-        print("\nRESULTADO: OK - ME, LI y letras sueltas detectadas; falsos positivos rechazados.")
+        print(
+            "\nRESULTADO: OK - ME, LI, la S del vídeo nuevo y las letras sueltas "
+            "detectadas; falsos positivos rechazados."
+        )
         return 0
     print("\nRESULTADO: FALLO - revisa el detector.")
     return 1
